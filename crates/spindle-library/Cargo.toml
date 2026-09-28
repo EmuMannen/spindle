@@ -1,0 +1,13 @@
+[package]
+name = "spindle-library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lofty = "0.25.4"
+spindle-types = { version = "0.1.0", path = "../spindle-types" }
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+thiserror = "2.0.21"
+tracing = "0.1.44"
+walkdir = "2.5.0"

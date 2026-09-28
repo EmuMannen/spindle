@@ -1,0 +1,21 @@
+# Copy to /etc/spindle/config.toml (matches spindle.service's --config path)
+# and edit `library.roots` at minimum — everything else has a sane
+# default. See spindle-daemon/src/config.rs for the full schema.
+
+[library]
+roots = ["/home/user/Music"]
+
+# Uncomment to override the defaults (/var/lib/spindle/..., matching this
+# unit's StateDirectory=spindle):
+# db_path = "/var/lib/spindle/library.sqlite3"
+# art_cache_dir = "/var/lib/spindle/art-cache"
+
+[playback]
+# device = "default"
+# volume_enabled = true
+# volume_percent = 50
+# normalization_enabled = true
+# allow_duplicate_albums = false
+
+[api]
+# bind = "127.0.0.1:7878"

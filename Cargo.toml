@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/spindle-types",
+    "crates/spindle-library",
+    "crates/spindle-player",
+    "crates/spindle-api",
+    "crates/spindle-daemon",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+lto = true
+codegen-units = 1

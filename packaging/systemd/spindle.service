@@ -1,0 +1,53 @@
+# Install: see the "Deployment" section in DESIGN.md for the full
+# sequence (build, install binary, write config, install this unit).
+#
+# The binary/service is currently named "spindle" — see DESIGN.md's naming
+# discussion; a rename touches this filename, ExecStart, and
+# SYSLOG_IDENTIFIER-derived journalctl filtering together.
+
+[Unit]
+Description=Album-oriented local music playback service
+After=network.target sound.target
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/spindle run --config /etc/spindle/config.toml
+Restart=on-failure
+RestartSec=2
+
+# Ephemeral, unprivileged user created on the fly by systemd — no
+# manual `useradd` needed. `audio` gives access to the ALSA device
+# nodes; without it, opening any hw:/plughw: device (or most `default`
+# routes) will fail with a permissions error.
+DynamicUser=yes
+SupplementaryGroups=audio
+
+# Persistent state (the library database + cached album art). systemd
+# creates /var/lib/spindle, chowns it to the DynamicUser above, and this is
+# where config.toml's default library.db_path/art_cache_dir point.
+StateDirectory=spindle
+
+# Sandboxing. DynamicUser=yes already implies ProtectSystem=strict and
+# ProtectHome=read-only, but they're spelled out here so the intent is
+# visible without having to know that. ProtectHome=read-only is enough
+# if your library lives under /home; if it lives elsewhere (e.g.
+# /srv/music), that path is otherwise invisible to the service and
+# needs an explicit allow — add it via a drop-in rather than editing
+# this file, so package upgrades don't clobber your override:
+#   systemctl edit spindle
+#   [Service]
+#   ReadOnlyPaths=/srv/music
+ProtectSystem=strict
+ProtectHome=read-only
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

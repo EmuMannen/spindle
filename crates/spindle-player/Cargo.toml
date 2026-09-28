@@ -1,0 +1,13 @@
+[package]
+name = "spindle-player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alsa = "0.12.1"
+spindle-types = { version = "0.1.0", path = "../spindle-types" }
+symphonia = { version = "0.6.1", features = ["flac", "mp3"] }
+thiserror = "2.0.21"
+tokio = { version = "1.53.1", features = ["sync", "rt", "macros"] }
+tracing = "0.1.44"
