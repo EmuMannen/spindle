@@ -13,11 +13,13 @@
 //! volume_percent = 50
 //!
 //! [api]
-//! bind = "127.0.0.1:7878"
+//! bind = "0.0.0.0:7878"  # see ApiConfig::default()'s doc comment
 //! ```
 //! Every field outside `library.roots` has a default matching
 //! DESIGN.md's stated conservative defaults, so a minimal config only
-//! needs to list where the music actually is.
+//! needs to list where the music actually is — `[api] bind` is the one
+//! field worth setting explicitly in most real deployments; see
+//! `ApiConfig::default()` below for why it isn't the default itself.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -94,6 +96,17 @@ pub struct ApiConfig {
 }
 
 impl Default for ApiConfig {
+    /// Loopback-only. Deliberate, not an oversight: there's no
+    /// authentication on this API yet, so listening on every interface
+    /// out of the box felt like the wrong thing to do silently (see
+    /// spindle-api's `CorsLayer::permissive()` for the same reasoning).
+    ///
+    /// In practice this means most real deployments *do* need to set
+    /// `[api] bind` explicitly — a frontend like Sleeves has no backend
+    /// of its own to proxy through, so whatever browser has it open
+    /// talks to this address directly. If that browser isn't on the
+    /// same machine as spindle (the normal case), loopback won't reach
+    /// it; set this to `0.0.0.0:<port>` or spindle's specific LAN IP.
     fn default() -> Self {
         Self { bind: "127.0.0.1:7878".parse().unwrap() }
     }

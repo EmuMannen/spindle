@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use axum::routing::{get, post};
 use axum::Router;
+use tower_http::cors::CorsLayer;
 
 pub use error::ApiError;
 pub use state::AppState;
@@ -41,5 +42,13 @@ pub fn router(state: AppState) -> Router {
         .route("/volume", get(transport::get_volume).put(transport::put_volume))
         .route("/normalization", get(transport::get_normalization).put(transport::put_normalization))
         .route("/ws", get(ws::upgrade))
+        // Permissive by design, not an oversight: there's no auth on this
+        // API at all yet (anything that can reach the port can already
+        // issue commands via curl), so restricting *browser* origins would
+        // block legitimate frontends like Sleeves — served from any host/
+        // port, or straight off disk — without stopping anything a
+        // same-origin restriction would actually be protecting against.
+        // Revisit together with adding real auth, not before it.
+        .layer(CorsLayer::permissive())
         .with_state(state)
 }

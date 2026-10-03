@@ -18,4 +18,15 @@ roots = ["/home/user/Music"]
 # allow_duplicate_albums = false
 
 [api]
-# bind = "127.0.0.1:7878"
+# Defaults to "127.0.0.1:7878" — loopback only — if left commented out.
+# That default is deliberate: there's no authentication on this API at
+# all yet, so listening on every interface out of the box felt like the
+# wrong thing to do silently.
+#
+# But if you're controlling spindle from a web frontend like Sleeves
+# running on another device (the normal case, not an edge case), that
+# browser needs to reach this port directly — Sleeves itself has no
+# backend to proxy through, see its own config.js. Loopback won't do;
+# uncomment and set this to an address other machines on your LAN can
+# actually reach, e.g. the server's own LAN IP:
+# bind = "0.0.0.0:7878"

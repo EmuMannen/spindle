@@ -83,6 +83,14 @@ pub fn scan_directory(
         if !AUDIO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
             continue;
         }
+        // AppleDouble sidecar files (macOS writes these alongside real
+        // files on any filesystem without native resource-fork/xattr
+        // support — SMB, NFS, exFAT, ...) keep the original extension,
+        // so they pass the check above, but aren't real audio and
+        // nothing well-formed should attempt to parse them as such.
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("._")) {
+            continue;
+        }
 
         let path_str = path.to_string_lossy().to_string();
         let meta = match fs::metadata(path) {
@@ -108,10 +116,22 @@ pub fn scan_directory(
             continue;
         }
 
-        let parsed = match parse_track(path) {
-            Ok(p) => p,
-            Err(e) => {
+        // catch_unwind, not just `?`: lofty is a third-party parser fed
+        // arbitrary (sometimes actively malformed, e.g. a mis-tagged
+        // non-audio file) input, and a panic deep inside it would
+        // otherwise unwind straight past the `Err` arm below and abort
+        // the whole scan over one bad file. Same containment pattern
+        // used in spindle-player for the same reason.
+        let parsed = match std::panic::catch_unwind(|| parse_track(path)) {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
                 summary.errors.push((path.to_path_buf(), e.to_string()));
+                continue;
+            }
+            Err(panic) => {
+                let message = panic_message(&panic);
+                tracing::warn!(path = %path.display(), %message, "tag parser panicked; skipping file");
+                summary.errors.push((path.to_path_buf(), format!("tag parser panicked: {message}")));
                 continue;
             }
         };
@@ -273,6 +293,16 @@ fn parse_track(path: &Path) -> Result<ParsedTrack> {
     })
 }
 
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = panic.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = panic.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
 fn parse_leading_number(s: &str) -> Option<u32> {
     s.split(['/', ' ']).next()?.trim().parse().ok()
 }
@@ -324,4 +354,38 @@ fn find_folder_art(dir: Option<&Path>) -> Option<(String, String)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh, empty scratch directory for one test, removed on the way
+    /// out. No `tempfile` dependency for this -- a unique path under the
+    /// OS temp dir is enough for one-off scan-directory tests.
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("spindle-library-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn appledouble_sidecar_files_are_skipped_without_being_parsed() {
+        let root = temp_dir("appledouble");
+        // Deliberately not valid FLAC data. If the `._` skip regressed
+        // and this were handed to the tag parser, it would show up in
+        // `errors` (or worse — see the panic-containment comment on the
+        // scan loop's parse_track call) instead of being silently
+        // ignored, which is exactly what this test guards against.
+        fs::write(root.join("._track.flac"), b"not a real flac file").unwrap();
+
+        let db = LibraryDb::open_in_memory().unwrap();
+        let summary = scan_directory(&db, &root, &root.join("art")).unwrap();
+
+        assert_eq!(summary.tracks_scanned, 0);
+        assert!(summary.errors.is_empty(), "expected no errors, got {:?}", summary.errors);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

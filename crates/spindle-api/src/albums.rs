@@ -4,11 +4,24 @@ use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use spindle_types::{Album, AlbumId};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use spindle_types::{Album, AlbumId, Track};
 
 use crate::error::ApiError;
 use crate::state::AppState;
+
+/// `GET /albums/:id`'s response: the album plus its full track list, in
+/// play order. A separate wire type rather than reusing `Album` — the
+/// list endpoint deliberately stays track-free (DESIGN.md's `GET
+/// /albums` is a browsing list, not the album's full detail), but
+/// there's no reason a frontend viewing one album should need a second
+/// round trip to get its tracklist.
+#[derive(Serialize)]
+pub struct AlbumDetail {
+    #[serde(flatten)]
+    pub album: Album,
+    pub tracks: Vec<Track>,
+}
 
 #[derive(Deserialize)]
 pub struct AlbumsQuery {
@@ -36,9 +49,12 @@ pub async fn list_albums(
 pub async fn get_album(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
-) -> Result<Json<Album>, ApiError> {
-    let album = state.library.lock().unwrap().db.get_album(AlbumId(id))?.ok_or(ApiError::NotFound)?;
-    Ok(Json(album))
+) -> Result<Json<AlbumDetail>, ApiError> {
+    let album_id = AlbumId(id);
+    let library = state.library.lock().unwrap();
+    let album = library.db.get_album(album_id)?.ok_or(ApiError::NotFound)?;
+    let tracks = library.db.list_tracks_for_album(album_id)?;
+    Ok(Json(AlbumDetail { album, tracks }))
 }
 
 pub async fn get_album_art(
