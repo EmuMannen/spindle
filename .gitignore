@@ -2,3 +2,7 @@
 *.sqlite3
 *.sqlite3-*
 /art-cache/
+# Prebuilt release binaries staged for packaging/install.sh -- rebuildable
+# artifacts, not source; drop a binary per architecture here before running
+# the installer, they just aren't meant to live in history.
+/packaging/target/
