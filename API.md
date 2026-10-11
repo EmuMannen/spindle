@@ -39,8 +39,9 @@ document is a practical reference for the wire format, not the "why".
   - `409` — the request shape was fine, but the
     Player actor couldn't apply it right now (already queued, nothing
     to play, bad queue index, unresolvable album). This is deliberately
-    coarse — see the note in `spindle-api/src/error.rs` — a single code
-    for "the actor said no", not a precise taxonomy per failure mode.
+    coarse — one code for "the actor said no", not a precise taxonomy
+    per failure mode; the `error` message is where the specific reason
+    lives.
   - `500` — something lower-level failed (a library/DB error).
 
 ## Status
@@ -81,8 +82,8 @@ and `queue` are separate concepts.
 Lists every album in the library, sorted by artist/title.
 
 Query params (both optional, case-insensitive exact match, combinable):
-`?artist=Sade`, `?genre=Funk%20%2F%20Soul`. No pagination — see the
-note in `spindle-api/src/albums.rs` for why.
+`?artist=Sade`, `?genre=Funk%20%2F%20Soul`. No pagination — a home
+library runs to hundreds of albums, not the scale pagination exists for.
 
 ```json
 [
