@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Robert Palmqvist
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Entry point for the spindle daemon. Covers all five build-order
 //! steps: library scanning (spindle-library), album-queue playback (the
 //! transport/queue actor in spindle-player), the REST/WebSocket API

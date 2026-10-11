@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Robert Palmqvist
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Playback engine: symphonia decode + ALSA output with gapless
 //! buffering within an album, ReplayGain/volume as a combined gain
 //! stage, and — as of build-order step 3 — the CD-transport + queue

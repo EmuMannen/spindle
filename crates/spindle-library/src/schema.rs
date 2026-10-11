@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Robert Palmqvist
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS albums (
     id                    INTEGER PRIMARY KEY,

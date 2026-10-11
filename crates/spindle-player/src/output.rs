@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Robert Palmqvist
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 use alsa::pcm::{Access, Format, HwParams, PCM, State};
 use alsa::{Direction, ValueOr};
 

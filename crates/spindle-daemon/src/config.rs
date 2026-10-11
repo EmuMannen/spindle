@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Robert Palmqvist
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! The single TOML config file DESIGN.md's systemd section calls for —
 //! everything `spindle run` needs, so a systemd unit can point at one fixed
 //! path instead of a long argument list.

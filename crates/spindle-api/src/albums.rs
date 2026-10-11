@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Robert Palmqvist
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};

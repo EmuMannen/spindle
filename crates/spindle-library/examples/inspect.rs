@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Robert Palmqvist
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 fn main() {
     let db_path = std::env::args().nth(1).unwrap();
     let conn = rusqlite::Connection::open(&db_path).unwrap();

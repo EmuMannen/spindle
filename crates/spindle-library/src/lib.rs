@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Robert Palmqvist
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Library indexing: scans local FLAC/MP3 files for metadata (Vorbis
 //! Comments / ID3) and album art, grouping tracks into albums, and keeps
 //! the result in a SQLite database. Pure data-layer — no playback, no

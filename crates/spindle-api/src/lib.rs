@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Robert Palmqvist
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! REST + WebSocket remote-control surface (axum), per DESIGN.md's
 //! "Remote control API" section — build-order step 4. Wraps a
 //! `spindle_player::PlayerHandle` (transport/queue/volume/normalization

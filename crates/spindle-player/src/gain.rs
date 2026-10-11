@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Robert Palmqvist
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 /// Resolves the ReplayGain + volume config for one album into a single
 /// linear multiplier applied to every decoded sample. Combining these
 /// into one number (rather than two separate stages) means silent
