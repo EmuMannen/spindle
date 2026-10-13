@@ -251,7 +251,7 @@ Sleeves has no backend of its own to install — it's a static web page.
 The installer just needs somewhere to serve it from:
 
 ```bash
-sudo deploy/install.sh
+sudo packaging/install.sh
 ```
 
 This deploys `frontend/` to `/opt/sleeves` and registers it as a
