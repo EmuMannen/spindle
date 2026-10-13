@@ -51,7 +51,7 @@ a time, gaplessly.
 doesn't need babysitting — no garbage-collector pauses mid-playback, no
 "restart the app, it froze again." A bad file or a decoder hiccup is
 caught and logged, not allowed to take the whole service down; see
-[DESIGN.md's crash-containment notes](DESIGN.md#systemd-integration-build-order-step-5--implemented)
+[DESIGN.md's crash-containment notes](DESIGN.md#systemd-integration)
 if you want the details. It's meant to run as a systemd service for
 months, unattended, the same way you'd expect a real CD transport to
 just sit there and work.
