@@ -45,6 +45,11 @@ enum CliCommand {
     Albums {
         #[command(flatten)]
         db: DbArgs,
+
+        /// Directory where extracted album art is cached — must match
+        /// whatever `scan` was given, if it was overridden.
+        #[arg(long, default_value = "art-cache")]
+        art_cache: PathBuf,
     },
 
     /// Queue one or more albums and play them through the transport +
@@ -62,6 +67,11 @@ enum CliCommand {
 
         #[command(flatten)]
         playback: PlaybackArgs,
+
+        /// Directory where extracted album art is cached — must match
+        /// whatever `scan` was given, if it was overridden.
+        #[arg(long, default_value = "art-cache")]
+        art_cache: PathBuf,
     },
 
     /// Run the REST + WebSocket control API (DESIGN.md build order step
@@ -79,6 +89,11 @@ enum CliCommand {
 
         #[command(flatten)]
         playback: PlaybackArgs,
+
+        /// Directory where extracted album art is cached — must match
+        /// whatever `scan` was given, if it was overridden.
+        #[arg(long, default_value = "art-cache")]
+        art_cache: PathBuf,
     },
 
     /// Run as the actual service: load a config file, scan the
@@ -147,9 +162,13 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         CliCommand::Scan { root, db, art_cache } => scan(root, db.db, art_cache),
-        CliCommand::Albums { db } => albums(db.db),
-        CliCommand::Play { album_ids, db, playback } => play(db.db, album_ids, playback).await,
-        CliCommand::Serve { db, bind, playback } => serve(db.db, bind, playback).await,
+        CliCommand::Albums { db, art_cache } => albums(db.db, art_cache),
+        CliCommand::Play { album_ids, db, playback, art_cache } => {
+            play(db.db, album_ids, playback, art_cache).await
+        }
+        CliCommand::Serve { db, bind, playback, art_cache } => {
+            serve(db.db, bind, playback, art_cache).await
+        }
         CliCommand::Run { config } => run(config).await,
     }
 }
@@ -203,8 +222,8 @@ fn scan(root: PathBuf, db: PathBuf, art_cache: PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn albums(db: PathBuf) -> anyhow::Result<()> {
-    let library = spindle_library::Library::open(&db, "art-cache")
+fn albums(db: PathBuf, art_cache: PathBuf) -> anyhow::Result<()> {
+    let library = spindle_library::Library::open(&db, &art_cache)
         .with_context(|| format!("opening library database at {}", db.display()))?;
     for album in library.db.list_albums()? {
         println!(
@@ -236,7 +255,7 @@ struct DaemonLibrary(std::sync::Mutex<spindle_library::Library>);
 
 impl spindle_player::LibrarySource for DaemonLibrary {
     fn resolve_album(&self, album_id: AlbumId) -> Result<spindle_player::ResolvedAlbum, spindle_player::ResolveError> {
-        let library = self.0.lock().unwrap();
+        let library = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let tracks = library.db.list_tracks_for_album(album_id)?;
         if tracks.is_empty() {
             return Err(format!("album {} has no tracks", album_id.0).into());
@@ -260,8 +279,13 @@ impl spindle_player::LibrarySource for DaemonLibrary {
     }
 }
 
-async fn play(db: PathBuf, album_ids: Vec<i64>, playback: PlaybackArgs) -> anyhow::Result<()> {
-    let library = spindle_library::Library::open(&db, "art-cache")
+async fn play(
+    db: PathBuf,
+    album_ids: Vec<i64>,
+    playback: PlaybackArgs,
+    art_cache: PathBuf,
+) -> anyhow::Result<()> {
+    let library = spindle_library::Library::open(&db, &art_cache)
         .with_context(|| format!("opening library database at {}", db.display()))?;
 
     // Fail fast on a typo'd album id rather than discovering it only
@@ -302,15 +326,20 @@ async fn play(db: PathBuf, album_ids: Vec<i64>, playback: PlaybackArgs) -> anyho
     Ok(())
 }
 
-async fn serve(db: PathBuf, bind: SocketAddr, playback: PlaybackArgs) -> anyhow::Result<()> {
+async fn serve(
+    db: PathBuf,
+    bind: SocketAddr,
+    playback: PlaybackArgs,
+    art_cache: PathBuf,
+) -> anyhow::Result<()> {
     // Two separate connections to the same database (both opened in
     // WAL mode by spindle-library) rather than sharing one behind an extra
     // layer of indirection: the Player actor's resolver and the API's
     // album-browsing endpoints have no reason to coordinate, and SQLite
     // handles concurrent readers/writer across connections natively.
-    let player_library = spindle_library::Library::open(&db, "art-cache")
+    let player_library = spindle_library::Library::open(&db, &art_cache)
         .with_context(|| format!("opening library database at {}", db.display()))?;
-    let api_library = spindle_library::Library::open(&db, "art-cache")
+    let api_library = spindle_library::Library::open(&db, &art_cache)
         .with_context(|| format!("opening library database at {}", db.display()))?;
 
     let handle = spindle_player::spawn_player(

@@ -10,7 +10,7 @@ use spindle_types::{AlbumId, Command, Event, PlaybackStatus, QueueEntry, Transpo
 
 use crate::gain::GainConfig;
 use crate::resolver::{LibrarySource, ResolvedTrack};
-use crate::worker::{self, TrackSource, WorkerCommand, WorkerEvent};
+use crate::worker::{self, TrackSource, WorkerCommand, WorkerEvent, WorkerEventMsg};
 
 /// A CD player skips to the previous track if you're this far or less
 /// into the current one; otherwise it restarts the current track. See
@@ -111,7 +111,7 @@ impl PlayerHandle {
 pub fn spawn_player(resolver: Arc<dyn LibrarySource>, config: PlayerConfig) -> PlayerHandle {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<CommandEnvelope>();
     let (worker_cmd_tx, worker_cmd_rx) = std::sync::mpsc::channel::<WorkerCommand>();
-    let (worker_evt_tx, worker_evt_rx) = mpsc::unbounded_channel::<WorkerEvent>();
+    let (worker_evt_tx, worker_evt_rx) = mpsc::unbounded_channel::<WorkerEventMsg>();
     let (events_tx, _) = broadcast::channel::<Event>(64);
     let (status_tx, status_rx) = watch::channel(PlaybackStatus {
         transport_state: TransportState::Stopped,
@@ -150,6 +150,7 @@ pub fn spawn_player(resolver: Arc<dyn LibrarySource>, config: PlayerConfig) -> P
             volume_enabled: config.volume_enabled,
             volume_percent: config.volume_percent,
             normalization_enabled: config.normalization_enabled,
+            generation: 0,
             worker_cmd: worker_cmd_tx,
             status_tx,
             events_tx,
@@ -164,7 +165,7 @@ pub fn spawn_player(resolver: Arc<dyn LibrarySource>, config: PlayerConfig) -> P
 async fn run_actor(
     mut actor: PlayerActor,
     mut commands: mpsc::UnboundedReceiver<CommandEnvelope>,
-    mut worker_events: mpsc::UnboundedReceiver<WorkerEvent>,
+    mut worker_events: mpsc::UnboundedReceiver<WorkerEventMsg>,
 ) {
     loop {
         tokio::select! {
@@ -236,6 +237,13 @@ struct PlayerActor {
     volume_percent: u8,
     normalization_enabled: bool,
 
+    /// Identifies the worker job the actor currently considers "live".
+    /// Bumped whenever a `Stop` or a new `PlayFrom` is sent to the
+    /// worker, so a `WorkerEventMsg` left over from a job that's since
+    /// been superseded (still in flight when the switch happened) can
+    /// be recognized as stale and ignored — see `handle_worker_event`.
+    generation: u64,
+
     worker_cmd: StdSender<WorkerCommand>,
     status_tx: watch::Sender<PlaybackStatus>,
     events_tx: broadcast::Sender<Event>,
@@ -288,8 +296,19 @@ impl PlayerActor {
         }
     }
 
-    fn handle_worker_event(&mut self, evt: WorkerEvent) {
-        match evt {
+    fn handle_worker_event(&mut self, msg: WorkerEventMsg) {
+        if msg.generation != self.generation {
+            // Stale: this event was produced by a job that's since been
+            // superseded by a Stop or a new PlayFrom. Applying it now
+            // would corrupt state belonging to whatever's current.
+            tracing::debug!(
+                event_generation = msg.generation,
+                current_generation = self.generation,
+                "dropping stale worker event"
+            );
+            return;
+        }
+        match msg.event {
             WorkerEvent::TrackStarted { index } => {
                 self.current_track_index = index;
                 self.position_ms = 0;
@@ -339,9 +358,14 @@ impl PlayerActor {
                         });
                         return Err(message);
                     }
-                    let next = self.queue.remove(0);
-                    self.emit(Event::QueueChanged);
-                    self.set_current(next)?;
+                    if !self.pop_next_playable() {
+                        let message =
+                            "nothing to play: no queued album could be resolved".to_string();
+                        self.emit(Event::Error {
+                            message: message.clone(),
+                        });
+                        return Err(message);
+                    }
                 }
                 self.start_playback_from(self.current_track_index);
             }
@@ -364,6 +388,7 @@ impl PlayerActor {
             self.transport_state,
             TransportState::Playing | TransportState::Paused
         ) {
+            self.next_generation();
             let _ = self.worker_cmd.send(WorkerCommand::Stop);
             self.transport_state = TransportState::Stopped;
             self.current_track_index = 0;
@@ -379,6 +404,7 @@ impl PlayerActor {
             self.transport_state,
             TransportState::Playing | TransportState::Paused
         ) {
+            self.next_generation();
             let _ = self.worker_cmd.send(WorkerCommand::Stop);
         }
         self.clear_current();
@@ -386,23 +412,15 @@ impl PlayerActor {
     }
 
     /// Shared by `Reject` and the worker's natural end-of-album signal:
-    /// pull the next queued album and play it, or settle on `Stopped`.
-    /// Neither caller has a synchronous reply to give (`Reject` always
-    /// succeeds as far as its own caller is concerned — ejecting isn't
+    /// pull the next *playable* queued album and play it, or settle on
+    /// `Stopped` once the queue has nothing left that resolves. Neither
+    /// caller has a synchronous reply to give (`Reject` always succeeds
+    /// as far as its own caller is concerned — ejecting isn't
     /// conditional; the worker-event path has no caller at all) so a
     /// resolve failure here is only ever reported via `Event::Error`
     /// (already emitted inside `set_current`), not returned.
     fn advance_queue_or_stop(&mut self) {
-        if self.queue.is_empty() {
-            self.transport_state = TransportState::Stopped;
-            self.emit(Event::TransportStateChanged {
-                state: TransportState::Stopped,
-            });
-            return;
-        }
-        let next = self.queue.remove(0);
-        self.emit(Event::QueueChanged);
-        if self.set_current(next).is_ok() {
+        if self.pop_next_playable() {
             self.start_playback_from(0);
         } else {
             self.transport_state = TransportState::Stopped;
@@ -410,6 +428,22 @@ impl PlayerActor {
                 state: TransportState::Stopped,
             });
         }
+    }
+
+    /// Pops albums off the front of the queue until one resolves
+    /// successfully (becoming `current`) or the queue runs out —
+    /// instead of giving up after the first pop that fails to resolve
+    /// (e.g. a transient DB error) and leaving later, perfectly playable
+    /// entries stuck behind it. Returns whether an album became current.
+    fn pop_next_playable(&mut self) -> bool {
+        while !self.queue.is_empty() {
+            let next = self.queue.remove(0);
+            self.emit(Event::QueueChanged);
+            if self.set_current(next).is_ok() {
+                return true;
+            }
+        }
+        false
     }
 
     // -- Skip -----------------------------------------------------------
@@ -454,6 +488,7 @@ impl PlayerActor {
                 let _ = self.worker_cmd.send(WorkerCommand::SkipTo(index));
             }
             TransportState::Paused => {
+                self.next_generation();
                 let _ = self.worker_cmd.send(WorkerCommand::Stop);
                 self.transport_state = TransportState::Stopped;
                 self.emit(Event::TransportStateChanged {
@@ -540,6 +575,15 @@ impl PlayerActor {
 
     // -- Shared helpers ---------------------------------------------------
 
+    /// Starts a new "live" generation and returns it — call this
+    /// whenever sending `WorkerCommand::Stop` or a new `PlayFrom`, so
+    /// any event already in flight from the job being superseded is
+    /// recognized as stale by `handle_worker_event`.
+    fn next_generation(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
+    }
+
     fn gain_multiplier(&self) -> f32 {
         GainConfig {
             normalization_enabled: self.normalization_enabled,
@@ -553,7 +597,13 @@ impl PlayerActor {
     /// Does not change transport state or touch the worker — callers
     /// decide separately whether to actually start playback.
     fn set_current(&mut self, album_id: AlbumId) -> Result<(), String> {
-        match self.resolver.resolve_album(album_id) {
+        // `resolve_album` is synchronous, blocking SQLite I/O (see
+        // spindle-daemon's `DaemonLibrary`), and this runs on a tokio
+        // task shared with other async work (the API server, the WS
+        // push loop) — `block_in_place` hands this task's worker thread
+        // off to the blocking pool for the call's duration instead of
+        // stalling whatever else that thread would otherwise run.
+        match tokio::task::block_in_place(|| self.resolver.resolve_album(album_id)) {
             Ok(resolved) => {
                 self.current_album = Some(album_id);
                 self.current_tracks = resolved.tracks;
@@ -595,10 +645,12 @@ impl PlayerActor {
                 bits_per_sample: t.bits_per_sample,
             })
             .collect();
+        let generation = self.next_generation();
         let _ = self.worker_cmd.send(WorkerCommand::PlayFrom {
             tracks,
             start_index: index,
             gain_multiplier: self.gain_multiplier(),
+            generation,
         });
         self.transport_state = TransportState::Playing;
         self.emit(Event::TransportStateChanged {
@@ -734,6 +786,7 @@ mod tests {
                 volume_enabled: config.volume_enabled,
                 volume_percent: config.volume_percent,
                 normalization_enabled: config.normalization_enabled,
+                generation: 0,
                 worker_cmd: worker_cmd_tx,
                 status_tx,
                 events_tx,
@@ -982,7 +1035,10 @@ mod tests {
         });
         h.drain_worker_cmds();
 
-        h.actor.handle_worker_event(WorkerEvent::AlbumFinished);
+        h.actor.handle_worker_event(WorkerEventMsg {
+            generation: h.actor.generation,
+            event: WorkerEvent::AlbumFinished,
+        });
 
         assert_eq!(h.actor.current_album, Some(AlbumId(2)));
         assert_eq!(h.actor.transport_state, TransportState::Playing);
@@ -997,7 +1053,10 @@ mod tests {
         });
         h.cmd(Command::Play);
 
-        h.actor.handle_worker_event(WorkerEvent::AlbumFinished);
+        h.actor.handle_worker_event(WorkerEventMsg {
+            generation: h.actor.generation,
+            event: WorkerEvent::AlbumFinished,
+        });
 
         assert_eq!(h.actor.current_album, None);
         assert_eq!(h.actor.transport_state, TransportState::Stopped);

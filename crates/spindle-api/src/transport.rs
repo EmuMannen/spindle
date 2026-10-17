@@ -16,8 +16,25 @@ use crate::state::AppState;
 /// build a `Command`, hand it to the actor, wait for its verdict. This
 /// is the one place that waits and maps `Err` to a status code.
 async fn apply(state: &AppState, command: Command) -> Result<StatusCode, ApiError> {
-    state.player.send_await(command).await.map_err(ApiError::Conflict)?;
+    state.player.send_await(command).await.map_err(classify_command_error)?;
     Ok(StatusCode::ACCEPTED)
+}
+
+/// `PlayerHandle::send_await` only reports failures as a `String` (see
+/// `error.rs`'s "deliberately coarse for v1" note), but a couple of
+/// shapes are distinguishable without a typed error: the actor task
+/// being gone entirely is an infrastructure failure, not a normal
+/// command rejection, and an out-of-range queue index is "not found"
+/// rather than "conflict". Everything else (already queued, nothing to
+/// play, an unresolvable album) stays a 409 as before.
+fn classify_command_error(message: String) -> ApiError {
+    if message == "player actor is not running" || message == "player actor dropped the reply" {
+        ApiError::Internal(message)
+    } else if message.starts_with("no queued album at index") {
+        ApiError::NotFound
+    } else {
+        ApiError::Conflict(message)
+    }
 }
 
 #[derive(Deserialize)]

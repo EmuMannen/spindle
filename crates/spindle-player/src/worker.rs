@@ -31,6 +31,9 @@ pub enum WorkerCommand {
         tracks: Vec<TrackSource>,
         start_index: usize,
         gain_multiplier: f32,
+        /// Echoed back on every `WorkerEvent` this job produces — see
+        /// `WorkerEventMsg`.
+        generation: u64,
     },
     Pause,
     Resume,
@@ -64,6 +67,17 @@ pub enum WorkerEvent {
     Error(String),
 }
 
+/// A `WorkerEvent` tagged with the generation of the job (`PlayFrom`)
+/// that produced it. The actor tracks which generation it currently
+/// considers "live" and ignores any event tagged with an older one —
+/// see `PlayerActor::handle_worker_event` — so a message already
+/// in flight when a Stop/Reject/new Play supersedes the job it came
+/// from can't be misapplied to whatever's current now.
+pub struct WorkerEventMsg {
+    pub generation: u64,
+    pub event: WorkerEvent,
+}
+
 const POSITION_REPORT_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Runs on a dedicated OS thread (not a tokio task): ALSA's blocking
@@ -74,7 +88,7 @@ const POSITION_REPORT_INTERVAL: Duration = Duration::from_millis(500);
 pub fn run(
     device: String,
     commands: Receiver<WorkerCommand>,
-    events: UnboundedSender<WorkerEvent>,
+    events: UnboundedSender<WorkerEventMsg>,
 ) {
     loop {
         match commands.recv() {
@@ -82,6 +96,7 @@ pub fn run(
                 tracks,
                 start_index,
                 gain_multiplier,
+                generation,
             }) => {
                 // `play_tracks` is the one piece of this daemon doing
                 // real hardware/decode I/O (ALSA, symphonia), so it's
@@ -95,12 +110,15 @@ pub fn run(
                 // contained and observable" goal, scoped to the actual
                 // highest-risk component.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    play_tracks(&device, &tracks, start_index, gain_multiplier, &commands, &events);
+                    play_tracks(&device, &tracks, start_index, gain_multiplier, generation, &commands, &events);
                 }));
                 if let Err(panic) = result {
                     let message = panic_message(&panic);
                     tracing::error!(%message, "playback worker panicked; recovered, ready for next command");
-                    let _ = events.send(WorkerEvent::Error(format!("internal playback error: {message}")));
+                    let _ = events.send(WorkerEventMsg {
+                        generation,
+                        event: WorkerEvent::Error(format!("internal playback error: {message}")),
+                    });
                 }
             }
             Err(RecvError) => return, // last handle dropped: shut down
@@ -135,19 +153,26 @@ fn play_tracks(
     tracks: &[TrackSource],
     start_index: usize,
     mut gain_multiplier: f32,
+    generation: u64,
     commands: &Receiver<WorkerCommand>,
-    events: &UnboundedSender<WorkerEvent>,
+    events: &UnboundedSender<WorkerEventMsg>,
 ) {
     let mut output: Option<AlsaOutput> = None;
     let mut index = start_index;
 
     while index < tracks.len() {
-        let _ = events.send(WorkerEvent::TrackStarted { index });
+        let _ = events.send(WorkerEventMsg {
+            generation,
+            event: WorkerEvent::TrackStarted { index },
+        });
 
         let mut decoder = match TrackDecoder::open(&tracks[index].path) {
             Ok(d) => d,
             Err(e) => {
-                let _ = events.send(WorkerEvent::Error(e.to_string()));
+                let _ = events.send(WorkerEventMsg {
+                    generation,
+                    event: WorkerEvent::Error(e.to_string()),
+                });
                 index += 1;
                 continue;
             }
@@ -158,14 +183,30 @@ fn play_tracks(
             bits_per_sample: tracks[index].bits_per_sample,
         };
 
-        if output.as_ref().is_none_or(|out| out.format() != format) {
+        // Compare sample_rate/channels plus the ALSA format actually
+        // negotiated with the device, not bits_per_sample itself: two
+        // tracks with different bits_per_sample (e.g. 24 vs 20) can
+        // still map to the same ALSA sample format (`alsa_format()`
+        // collapses anything over 16 bits to S32LE), and reopening the
+        // device for a difference that doesn't actually change what's
+        // sent to hardware breaks gapless playback for no reason.
+        let needs_reopen = output.as_ref().is_none_or(|out| {
+            let current = out.format();
+            current.sample_rate != format.sample_rate
+                || current.channels != format.channels
+                || current.alsa_format() != format.alsa_format()
+        });
+        if needs_reopen {
             if let Some(out) = output.take() {
                 let _ = out.drain();
             }
             match AlsaOutput::open(device, format) {
                 Ok(out) => output = Some(out),
                 Err(e) => {
-                    let _ = events.send(WorkerEvent::Error(e.to_string()));
+                    let _ = events.send(WorkerEventMsg {
+                        generation,
+                        event: WorkerEvent::Error(e.to_string()),
+                    });
                     return;
                 }
             }
@@ -177,6 +218,7 @@ fn play_tracks(
             &mut decoder,
             format,
             &mut gain_multiplier,
+            generation,
             commands,
             events,
         ) {
@@ -184,7 +226,10 @@ fn play_tracks(
             LoopExit::JumpTo(next) => index = next,
             LoopExit::Stopped => {
                 let _ = out.drain();
-                let _ = events.send(WorkerEvent::Stopped);
+                let _ = events.send(WorkerEventMsg {
+                    generation,
+                    event: WorkerEvent::Stopped,
+                });
                 return;
             }
             LoopExit::Resumed => unreachable!("write_track never returns Resumed"),
@@ -194,7 +239,10 @@ fn play_tracks(
     if let Some(out) = output {
         let _ = out.drain();
     }
-    let _ = events.send(WorkerEvent::AlbumFinished);
+    let _ = events.send(WorkerEventMsg {
+        generation,
+        event: WorkerEvent::AlbumFinished,
+    });
 }
 
 /// Decodes and writes one track, polling for control messages between
@@ -205,8 +253,9 @@ fn write_track(
     decoder: &mut TrackDecoder,
     format: OutputFormat,
     gain_multiplier: &mut f32,
+    generation: u64,
     commands: &Receiver<WorkerCommand>,
-    events: &UnboundedSender<WorkerEvent>,
+    events: &UnboundedSender<WorkerEventMsg>,
 ) -> LoopExit {
     let mut frames_written: u64 = 0;
     let mut last_position_report = Instant::now();
@@ -226,22 +275,31 @@ fn write_track(
         }
 
         match decoder.next_chunk() {
-            Ok(Some(mut samples)) => {
-                apply_gain(&mut samples, *gain_multiplier);
-                if let Err(e) = out.write(&samples) {
-                    let _ = events.send(WorkerEvent::Error(e.to_string()));
+            Ok(Some(samples)) => {
+                apply_gain(samples, *gain_multiplier);
+                if let Err(e) = out.write(samples) {
+                    let _ = events.send(WorkerEventMsg {
+                        generation,
+                        event: WorkerEvent::Error(e.to_string()),
+                    });
                     return LoopExit::Stopped;
                 }
                 frames_written += (samples.len() / format.channels as usize) as u64;
                 if last_position_report.elapsed() >= POSITION_REPORT_INTERVAL {
                     let ms = frames_written * 1000 / format.sample_rate as u64;
-                    let _ = events.send(WorkerEvent::Position { ms });
+                    let _ = events.send(WorkerEventMsg {
+                        generation,
+                        event: WorkerEvent::Position { ms },
+                    });
                     last_position_report = Instant::now();
                 }
             }
             Ok(None) => return LoopExit::TrackFinished,
             Err(e) => {
-                let _ = events.send(WorkerEvent::Error(e.to_string()));
+                let _ = events.send(WorkerEventMsg {
+                    generation,
+                    event: WorkerEvent::Error(e.to_string()),
+                });
                 return LoopExit::TrackFinished;
             }
         }

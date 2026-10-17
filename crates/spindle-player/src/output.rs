@@ -22,7 +22,7 @@ pub struct OutputFormat {
 }
 
 impl OutputFormat {
-    fn alsa_format(self) -> Format {
+    pub(crate) fn alsa_format(self) -> Format {
         if self.bits_per_sample <= 16 {
             Format::S16LE
         } else {
@@ -37,9 +37,25 @@ impl OutputFormat {
 const PERIOD_SIZE_FRAMES: i64 = 1024;
 const BUFFER_SIZE_FRAMES: i64 = PERIOD_SIZE_FRAMES * 4;
 
+/// Caps how many consecutive underrun/suspend recoveries `write_frames`
+/// will attempt for one write before giving up: without a cap, sustained
+/// hardware trouble (a flaky/throttled USB DAC, a system under heavy
+/// load) could spin `write_frames` forever, since `try_recover` keeps
+/// "succeeding" (re-preparing the stream) even while `writei` keeps
+/// failing right after — and nothing in that loop ever checks for a
+/// pending Stop/Pause/SkipTo, so the player would stay unresponsive to
+/// every command until the hardware recovered on its own.
+const MAX_CONSECUTIVE_RECOVERIES: u32 = 50;
+
 pub struct AlsaOutput {
     pcm: PCM,
     format: OutputFormat,
+    // Reused across `write` calls instead of allocating a fresh
+    // conversion buffer per call — this runs many times per second on
+    // the real-time playback path. `RefCell`, not `&mut self`, so
+    // `write` can stay `&self` (its callers hold a shared reference).
+    conv_i16: std::cell::RefCell<Vec<i16>>,
+    conv_i32: std::cell::RefCell<Vec<i32>>,
 }
 
 impl AlsaOutput {
@@ -60,7 +76,12 @@ impl AlsaOutput {
             pcm.hw_params(&hwp)?;
         }
         pcm.prepare()?;
-        Ok(Self { pcm, format })
+        Ok(Self {
+            pcm,
+            format,
+            conv_i16: std::cell::RefCell::new(Vec::new()),
+            conv_i32: std::cell::RefCell::new(Vec::new()),
+        })
     }
 
     pub fn format(&self) -> OutputFormat {
@@ -73,16 +94,14 @@ impl AlsaOutput {
     /// transient `-EPIPE` as a hard playback failure.
     pub fn write(&self, samples: &[f32]) -> Result<()> {
         if self.format.bits_per_sample <= 16 {
-            let buf: Vec<i16> = samples
-                .iter()
-                .map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16)
-                .collect();
+            let mut buf = self.conv_i16.borrow_mut();
+            buf.clear();
+            buf.extend(samples.iter().map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16));
             self.write_frames(&buf)
         } else {
-            let buf: Vec<i32> = samples
-                .iter()
-                .map(|s| (s.clamp(-1.0, 1.0) * i32::MAX as f32).round() as i32)
-                .collect();
+            let mut buf = self.conv_i32.borrow_mut();
+            buf.clear();
+            buf.extend(samples.iter().map(|s| (s.clamp(-1.0, 1.0) * i32::MAX as f32).round() as i32));
             self.write_frames(&buf)
         }
     }
@@ -91,13 +110,21 @@ impl AlsaOutput {
         let channels = self.format.channels as usize;
         let total_frames = buf.len() / channels;
         let mut written_frames = 0usize;
+        let mut consecutive_recoveries = 0u32;
 
         while written_frames < total_frames {
             let io = self.pcm.io_checked::<S>()?;
             let remaining = &buf[written_frames * channels..];
             match io.writei(remaining) {
-                Ok(n) => written_frames += n,
+                Ok(n) => {
+                    written_frames += n;
+                    consecutive_recoveries = 0;
+                }
                 Err(e) => {
+                    consecutive_recoveries += 1;
+                    if consecutive_recoveries > MAX_CONSECUTIVE_RECOVERIES {
+                        return Err(Error::Alsa(e));
+                    }
                     // Underrun (-EPIPE) or suspend (-ESTRPIPE): recover
                     // and retry the same slice rather than dropping audio.
                     self.pcm.try_recover(e, true)?;

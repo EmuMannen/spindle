@@ -7,13 +7,17 @@ use axum::Json;
 use serde_json::json;
 
 /// Maps to an HTTP response. Deliberately coarse for v1 — see
-/// DESIGN.md's REST section: the one structured case (`Conflict`)
-/// covers everything the Player actor's `send_await` can currently
-/// report (already queued, nothing to play, unresolvable album), all
-/// of which are "this command can't be applied to the current state"
-/// rather than a request-shape problem. Worth splitting out a real
-/// 404-vs-409 distinction once the actor's errors are typed rather than
-/// strings — noted as a known simplification, not an oversight.
+/// DESIGN.md's REST section: `Conflict` covers most of what the Player
+/// actor's `send_await` can report (already queued, nothing to play, an
+/// unresolvable album), all of which are "this command can't be applied
+/// to the current state" rather than a request-shape problem.
+/// `transport.rs`'s `classify_command_error` peels a couple of
+/// distinguishable shapes off before they'd otherwise land here too: an
+/// out-of-range queue index (a real 404) and the actor task being gone
+/// entirely (a real 5xx, via `Internal`). Worth replacing the remaining
+/// string-matching with a real typed error once the actor's errors are
+/// typed rather than strings — noted as a known simplification, not an
+/// oversight.
 pub enum ApiError {
     NotFound,
     /// The Player actor rejected the command; message is its own.

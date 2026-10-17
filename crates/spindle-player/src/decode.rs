@@ -25,6 +25,10 @@ pub struct TrackDecoder {
     track_id: u32,
     pub sample_rate: u32,
     pub channels: u16,
+    /// Reused across `next_chunk` calls instead of allocating a fresh
+    /// buffer per decoded packet — this runs many times per second on
+    /// the real-time playback path.
+    scratch: Vec<f32>,
 }
 
 impl TrackDecoder {
@@ -84,6 +88,7 @@ impl TrackDecoder {
             track_id,
             sample_rate,
             channels,
+            scratch: Vec::new(),
         })
     }
 
@@ -92,7 +97,7 @@ impl TrackDecoder {
     /// Packets that fail to decode are logged and skipped rather than
     /// aborting the whole track — a single corrupt frame shouldn't kill
     /// playback of the rest of the album.
-    pub fn next_chunk(&mut self) -> Result<Option<Vec<f32>>> {
+    pub fn next_chunk(&mut self) -> Result<Option<&mut [f32]>> {
         loop {
             let packet = match self.format.next_packet() {
                 Ok(Some(packet)) => packet,
@@ -110,9 +115,9 @@ impl TrackDecoder {
 
             match self.decoder.decode(&packet) {
                 Ok(decoded) => {
-                    let mut samples = Vec::new();
-                    decoded.copy_to_vec_interleaved(&mut samples);
-                    return Ok(Some(samples));
+                    self.scratch.clear();
+                    decoded.copy_to_vec_interleaved(&mut self.scratch);
+                    return Ok(Some(&mut self.scratch));
                 }
                 Err(SymphoniaError::DecodeError(msg)) => {
                     tracing::warn!(path = %self.path.display(), %msg, "skipping undecodable packet");

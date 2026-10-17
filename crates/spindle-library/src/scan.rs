@@ -140,6 +140,11 @@ pub fn scan_directory(
         };
 
         let album_key = (parsed.album_artist.clone(), parsed.album_title.clone());
+        // A DB write failure here (e.g. a transient "database is
+        // locked" or disk error) is recorded into `summary.errors` and
+        // this file is skipped, same as a tag-parse failure above —
+        // not propagated via `?`, which would silently abort the walk
+        // over every file later in `root`.
         let album_id = if let Some(id) = album_keys.get(&album_key) {
             *id
         } else {
@@ -147,19 +152,32 @@ pub fn scan_directory(
                 .parent()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let id = db.upsert_album(&NewAlbum {
+            let id = match db.upsert_album(&NewAlbum {
                 title: parsed.album_title.clone(),
                 album_artist: parsed.album_artist.clone(),
                 genre: parsed.genre.clone(),
                 year: parsed.year,
                 musicbrainz_album_id: parsed.musicbrainz_album_id.clone(),
                 directory_path: directory_path.clone(),
-            })?;
+            }) {
+                Ok(id) => id,
+                Err(e) => {
+                    summary.errors.push((path.to_path_buf(), e.to_string()));
+                    continue;
+                }
+            };
 
-            if let Some(art) = extract_album_art(&parsed, path, art_cache_dir, id) {
-                db.set_album_art(id, art.0, Some(&art.1), art.2.as_deref())?;
+            // Art is secondary to the album/track rows themselves — a
+            // failure to cache it shouldn't skip indexing the file.
+            let art_result = if let Some(art) = extract_album_art(&parsed, path, art_cache_dir, id) {
+                db.set_album_art(id, art.0, Some(&art.1), art.2.as_deref())
             } else if let Some((folder_art, mime)) = find_folder_art(path.parent()) {
-                db.set_album_art(id, ArtSource::Folder, Some(&folder_art), Some(&mime))?;
+                db.set_album_art(id, ArtSource::Folder, Some(&folder_art), Some(&mime))
+            } else {
+                Ok(())
+            };
+            if let Err(e) = art_result {
+                summary.errors.push((path.to_path_buf(), e.to_string()));
             }
 
             album_keys.insert(album_key, id);
@@ -167,7 +185,7 @@ pub fn scan_directory(
             id
         };
 
-        db.upsert_track(&NewTrack {
+        if let Err(e) = db.upsert_track(&NewTrack {
             album_id,
             disc_no: parsed.disc_no,
             track_no: parsed.track_no,
@@ -185,7 +203,10 @@ pub fn scan_directory(
             replaygain_track_peak: parsed.replaygain_track_peak,
             replaygain_album_gain_db: parsed.replaygain_album_gain_db,
             replaygain_album_peak: parsed.replaygain_album_peak,
-        })?;
+        }) {
+            summary.errors.push((path.to_path_buf(), e.to_string()));
+            continue;
+        }
         summary.tracks_scanned += 1;
     }
 
