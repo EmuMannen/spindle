@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::decode::TrackDecoder;
-use crate::output::{AlsaOutput, OutputFormat};
+use crate::output::{AlsaOutput, OutputFormat, WriteOutcome};
 
 /// One track to play. `bits_per_sample` is the source file's own bit
 /// depth (from the library), not something decoding tells us — it's
@@ -245,9 +245,44 @@ fn play_tracks(
     });
 }
 
+/// Non-blocking check for a pending command, applying the ones that
+/// don't need to unwind the write loop (`SetGain` in place, `Pause` by
+/// blocking in `wait_while_paused` until it resolves) and reporting only
+/// the ones that do (`Stop`, `SkipTo`, a disconnected channel, or a
+/// `Pause` that resolved to one of those) as a `LoopExit` the caller
+/// must act on.
+///
+/// Shared between `write_track`'s normal per-chunk poll and the
+/// `should_abort` closure handed to `AlsaOutput::write` (see below) —
+/// both need identical command handling, just at different points in
+/// the write path, so a command observed while deep in an ALSA recovery
+/// retry is handled exactly the same way it would be between chunks.
+fn poll_commands(commands: &Receiver<WorkerCommand>, gain_multiplier: &mut f32) -> Option<LoopExit> {
+    match commands.try_recv() {
+        Ok(WorkerCommand::Stop) => Some(LoopExit::Stopped),
+        Ok(WorkerCommand::SkipTo(next)) => Some(LoopExit::JumpTo(next)),
+        Ok(WorkerCommand::SetGain(g)) => {
+            *gain_multiplier = g;
+            None
+        }
+        Ok(WorkerCommand::Pause) => match wait_while_paused(commands) {
+            LoopExit::Resumed => None, // fall through and keep writing
+            exit => Some(exit),
+        },
+        Ok(WorkerCommand::PlayFrom { .. } | WorkerCommand::Resume) => None,
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => Some(LoopExit::Stopped),
+    }
+}
+
 /// Decodes and writes one track, polling for control messages between
 /// writes so Pause/Stop/Skip land within roughly one decoded chunk's
-/// worth of latency instead of only at track boundaries.
+/// worth of latency instead of only at track boundaries — and, via the
+/// `should_abort` closure handed to `out.write`, within a stuck ALSA
+/// recovery retry too (see `output.rs`'s `MAX_CONSECUTIVE_RECOVERIES`):
+/// without that, a device that's failing every write (e.g. an ALSA
+/// Loopback whose reader just went away) would make the worker deaf to
+/// Stop/SkipTo for as long as the retry loop keeps running.
 fn write_track(
     out: &AlsaOutput,
     decoder: &mut TrackDecoder,
@@ -261,28 +296,30 @@ fn write_track(
     let mut last_position_report = Instant::now();
 
     loop {
-        match commands.try_recv() {
-            Ok(WorkerCommand::Stop) => return LoopExit::Stopped,
-            Ok(WorkerCommand::SkipTo(next)) => return LoopExit::JumpTo(next),
-            Ok(WorkerCommand::SetGain(g)) => *gain_multiplier = g,
-            Ok(WorkerCommand::Pause) => match wait_while_paused(commands) {
-                LoopExit::Resumed => {} // fall through and keep writing
-                exit => return exit,
-            },
-            Ok(WorkerCommand::PlayFrom { .. } | WorkerCommand::Resume) => {}
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => return LoopExit::Stopped,
+        if let Some(exit) = poll_commands(commands, gain_multiplier) {
+            return exit;
         }
 
         match decoder.next_chunk() {
             Ok(Some(samples)) => {
                 apply_gain(samples, *gain_multiplier);
-                if let Err(e) = out.write(samples) {
-                    let _ = events.send(WorkerEventMsg {
-                        generation,
-                        event: WorkerEvent::Error(e.to_string()),
-                    });
-                    return LoopExit::Stopped;
+                let mut abort_exit: Option<LoopExit> = None;
+                let mut should_abort = || {
+                    abort_exit = poll_commands(commands, gain_multiplier);
+                    abort_exit.is_some()
+                };
+                match out.write(samples, &mut should_abort) {
+                    Ok(WriteOutcome::Completed) => {}
+                    Ok(WriteOutcome::Aborted) => {
+                        return abort_exit.expect("Aborted is only returned when poll_commands found an exit");
+                    }
+                    Err(e) => {
+                        let _ = events.send(WorkerEventMsg {
+                            generation,
+                            event: WorkerEvent::Error(e.to_string()),
+                        });
+                        return LoopExit::Stopped;
+                    }
                 }
                 frames_written += (samples.len() / format.channels as usize) as u64;
                 if last_position_report.elapsed() >= POSITION_REPORT_INTERVAL {

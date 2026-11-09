@@ -21,5 +21,5 @@ mod worker;
 pub use actor::{PlayerConfig, PlayerHandle, spawn_player};
 pub use error::{Error, Result};
 pub use gain::GainConfig;
-pub use output::{AlsaOutput, OutputFormat};
+pub use output::{AlsaOutput, OutputFormat, WriteOutcome};
 pub use resolver::{LibrarySource, ResolveError, ResolvedAlbum, ResolvedTrack};
