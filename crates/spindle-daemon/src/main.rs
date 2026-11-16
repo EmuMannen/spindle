@@ -210,8 +210,12 @@ fn scan(root: PathBuf, db: PathBuf, art_cache: PathBuf) -> anyhow::Result<()> {
         .with_context(|| format!("scanning {}", root.display()))?;
 
     println!(
-        "scanned {} track(s), {} unchanged, {} album(s) touched",
-        summary.tracks_scanned, summary.tracks_unchanged, summary.albums_touched
+        "scanned {} track(s), {} unchanged, {} album(s) touched, {} track(s) and {} album(s) removed",
+        summary.tracks_scanned,
+        summary.tracks_unchanged,
+        summary.albums_touched,
+        summary.tracks_removed,
+        summary.albums_removed,
     );
     if !summary.errors.is_empty() {
         println!("{} file(s) failed to parse:", summary.errors.len());
@@ -376,23 +380,46 @@ async fn run(config_path: PathBuf) -> anyhow::Result<()> {
     // handles concurrent readers/writer across connections natively.
     let scan_library = spindle_library::Library::open(&config.library.db_path, &config.library.art_cache_dir)
         .with_context(|| format!("opening library database at {}", config.library.db_path.display()))?;
-    for root in &config.library.roots {
-        match scan_library.scan(root) {
-            Ok(summary) => tracing::info!(
-                root = %root.display(),
-                tracks_scanned = summary.tracks_scanned,
-                tracks_unchanged = summary.tracks_unchanged,
-                albums_touched = summary.albums_touched,
-                errors = summary.errors.len(),
-                "scan complete"
-            ),
-            // One bad root (e.g. a removable drive that isn't mounted
-            // this boot) shouldn't stop the rest of the library, or the
-            // service, from coming up.
-            Err(error) => tracing::warn!(root = %root.display(), %error, "scan failed, continuing"),
+    let roots = config.library.roots.clone();
+    // Scanning a freshly-added batch of rips (tag parsing + art
+    // extraction per file) can take minutes on slow hardware (e.g. an
+    // RPi Zero 2 W) — easily past systemd's default 90s
+    // TimeoutStartSec, which kills and restarts the unit mid-scan
+    // (restart only "succeeds" because the next attempt skips what the
+    // killed one already upserted). Running the scan in a blocking task
+    // keeps it off the async executor thread, and EXTEND_TIMEOUT_USEC
+    // tells systemd we're still making progress so it extends the start
+    // timeout instead of killing us.
+    tokio::task::spawn_blocking(move || {
+        for root in &roots {
+            let mut last_notified = 0usize;
+            let result = scan_library.scan_with_progress(root, |considered| {
+                if considered - last_notified >= 25 {
+                    last_notified = considered;
+                    tracing::info!(root = %root.display(), files_considered = considered, "scan in progress");
+                    let _ = sd_notify::notify(&[sd_notify::NotifyState::ExtendTimeoutUsec(60_000_000)]);
+                }
+            });
+            match result {
+                Ok(summary) => tracing::info!(
+                    root = %root.display(),
+                    tracks_scanned = summary.tracks_scanned,
+                    tracks_unchanged = summary.tracks_unchanged,
+                    albums_touched = summary.albums_touched,
+                    tracks_removed = summary.tracks_removed,
+                    albums_removed = summary.albums_removed,
+                    errors = summary.errors.len(),
+                    "scan complete"
+                ),
+                // One bad root (e.g. a removable drive that isn't mounted
+                // this boot) shouldn't stop the rest of the library, or the
+                // service, from coming up.
+                Err(error) => tracing::warn!(root = %root.display(), %error, "scan failed, continuing"),
+            }
         }
-    }
-    drop(scan_library);
+    })
+    .await
+    .context("library scan task panicked")?;
 
     let player_library = spindle_library::Library::open(&config.library.db_path, &config.library.art_cache_dir)
         .with_context(|| format!("opening library database at {}", config.library.db_path.display()))?;

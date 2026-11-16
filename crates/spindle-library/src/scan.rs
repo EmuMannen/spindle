@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Robert Palmqvist
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -28,6 +28,11 @@ pub struct ScanSummary {
     pub tracks_scanned: usize,
     pub tracks_unchanged: usize,
     pub albums_touched: usize,
+    /// Tracks removed because their file is no longer present under
+    /// `root` (deleted, moved, or renamed since the last scan).
+    pub tracks_removed: usize,
+    /// Albums removed because every one of their tracks was removed.
+    pub albums_removed: usize,
     pub errors: Vec<(PathBuf, String)>,
 }
 
@@ -59,11 +64,21 @@ struct ParsedTrack {
 /// `(album_artist, album)`, and upserts everything into `db`. Cover art
 /// is extracted (embedded picture, falling back to a folder image) and
 /// cached under `art_cache_dir`. Files whose `(mtime, size)` match what's
-/// already stored are skipped without re-parsing tags.
+/// already stored are skipped without re-parsing tags. Tracks under
+/// `root` whose file no longer exists are removed from the database
+/// (and any album left with no tracks is removed with them), so a
+/// deleted/moved rip doesn't linger forever.
+///
+/// `on_progress` is called once per audio file considered (whether it
+/// turns out to be unchanged, scanned, or errored), with the running
+/// count — a scan of a large newly-added library can take minutes on
+/// slow hardware, and callers (e.g. the daemon's systemd startup path)
+/// use this as a heartbeat rather than going silent for the whole scan.
 pub fn scan_directory(
     db: &LibraryDb,
     root: &Path,
     art_cache_dir: &Path,
+    mut on_progress: impl FnMut(usize),
 ) -> Result<ScanSummary> {
     fs::create_dir_all(art_cache_dir).map_err(|e| Error::Io {
         path: art_cache_dir.to_path_buf(),
@@ -73,6 +88,11 @@ pub fn scan_directory(
     let mut summary = ScanSummary::default();
     // Album key -> (representative directory, album-level fields, picture)
     let mut album_keys: HashMap<(String, String), AlbumId> = HashMap::new();
+    let mut considered: usize = 0;
+    // Every file path seen on disk this walk, regardless of whether it
+    // turned out unchanged/scanned/errored — anything stored under
+    // `root` but NOT in this set by the end is gone from disk.
+    let mut seen_paths: HashSet<String> = HashSet::new();
 
     for entry in walkdir::WalkDir::new(root)
         .into_iter()
@@ -95,7 +115,11 @@ pub fn scan_directory(
             continue;
         }
 
+        considered += 1;
+        on_progress(considered);
+
         let path_str = path.to_string_lossy().to_string();
+        seen_paths.insert(path_str.clone());
         let meta = match fs::metadata(path) {
             Ok(m) => m,
             Err(e) => {
@@ -208,6 +232,18 @@ pub fn scan_directory(
             continue;
         }
         summary.tracks_scanned += 1;
+    }
+
+    let (tracks_removed, touched_albums) = db.delete_tracks_not_in(root, &seen_paths)?;
+    summary.tracks_removed = tracks_removed;
+    if !touched_albums.is_empty() {
+        let removed_albums = db.delete_albums_without_tracks(&touched_albums)?;
+        for album in &removed_albums {
+            if let Some(art_path) = &album.art_path {
+                let _ = fs::remove_file(art_path);
+            }
+        }
+        summary.albums_removed = removed_albums.len();
     }
 
     Ok(summary)
@@ -405,7 +441,7 @@ mod tests {
         fs::write(root.join("._track.flac"), b"not a real flac file").unwrap();
 
         let db = LibraryDb::open_in_memory().unwrap();
-        let summary = scan_directory(&db, &root, &root.join("art")).unwrap();
+        let summary = scan_directory(&db, &root, &root.join("art"), |_| {}).unwrap();
 
         assert_eq!(summary.tracks_scanned, 0);
         assert!(summary.errors.is_empty(), "expected no errors, got {:?}", summary.errors);

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Robert Palmqvist
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -243,6 +244,53 @@ impl LibraryDb {
         let rows = stmt.query_map(params![album_id.0], row_to_track)?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
+
+    /// Deletes every track whose `file_path` lies under `root` but isn't
+    /// in `keep` (the set of paths this scan actually saw on disk) —
+    /// otherwise a file removed since the last scan lingers in the
+    /// database, and in Sleeves' library view, forever. Returns the
+    /// number of tracks removed and the distinct albums they belonged
+    /// to, so the caller can then drop any album left with zero tracks.
+    pub fn delete_tracks_not_in(&self, root: &Path, keep: &HashSet<String>) -> Result<(usize, Vec<AlbumId>)> {
+        let mut stmt = self.conn.prepare("SELECT id, album_id, file_path FROM tracks")?;
+        let rows: Vec<(i64, i64, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+
+        let mut removed = 0usize;
+        let mut touched_albums = Vec::new();
+        for (track_id, album_id, file_path) in rows {
+            if Path::new(&file_path).starts_with(root) && !keep.contains(&file_path) {
+                self.conn.execute("DELETE FROM tracks WHERE id = ?1", params![track_id])?;
+                removed += 1;
+                touched_albums.push(AlbumId(album_id));
+            }
+        }
+        touched_albums.sort_by_key(|id| id.0);
+        touched_albums.dedup();
+        Ok((removed, touched_albums))
+    }
+
+    /// Deletes every album in `album_ids` that no longer has any tracks,
+    /// returning the deleted rows so the caller can also remove their
+    /// cached art file from disk.
+    pub fn delete_albums_without_tracks(&self, album_ids: &[AlbumId]) -> Result<Vec<Album>> {
+        let mut deleted = Vec::new();
+        for &album_id in album_ids {
+            let track_count: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM tracks WHERE album_id = ?1",
+                params![album_id.0],
+                |row| row.get(0),
+            )?;
+            if track_count == 0 {
+                if let Some(album) = self.get_album(album_id)? {
+                    deleted.push(album);
+                }
+                self.conn.execute("DELETE FROM albums WHERE id = ?1", params![album_id.0])?;
+            }
+        }
+        Ok(deleted)
+    }
 }
 
 fn row_to_album(row: &rusqlite::Row) -> rusqlite::Result<Album> {
@@ -402,5 +450,55 @@ mod tests {
     fn get_album_returns_none_for_missing_id() {
         let db = LibraryDb::open_in_memory().unwrap();
         assert!(db.get_album(AlbumId(999)).unwrap().is_none());
+    }
+
+    #[test]
+    fn delete_tracks_not_in_removes_only_missing_files_under_root() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let album_id = db.upsert_album(&sample_album()).unwrap();
+        db.upsert_track(&sample_track(album_id, 1, 1, "/music/Discovery/01.flac")).unwrap();
+        db.upsert_track(&sample_track(album_id, 1, 2, "/music/Discovery/02.flac")).unwrap();
+
+        // Only 02.flac was seen on this scan - 01.flac was deleted from disk.
+        let keep: HashSet<String> = ["/music/Discovery/02.flac".to_string()].into_iter().collect();
+        let (removed, touched) = db.delete_tracks_not_in(Path::new("/music"), &keep).unwrap();
+
+        assert_eq!(removed, 1);
+        assert_eq!(touched, vec![album_id]);
+        let remaining = db.list_tracks_for_album(album_id).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].file_path, "/music/Discovery/02.flac");
+    }
+
+    #[test]
+    fn delete_tracks_not_in_ignores_files_outside_root() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let album_id = db.upsert_album(&sample_album()).unwrap();
+        db.upsert_track(&sample_track(album_id, 1, 1, "/other-drive/Discovery/01.flac")).unwrap();
+
+        // A scan of /music must not touch tracks that live under a
+        // different, unrelated root - they simply weren't visited.
+        let (removed, touched) = db.delete_tracks_not_in(Path::new("/music"), &HashSet::new()).unwrap();
+
+        assert_eq!(removed, 0);
+        assert!(touched.is_empty());
+        assert_eq!(db.list_tracks_for_album(album_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn delete_albums_without_tracks_removes_only_empty_albums() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let emptied_album = db.upsert_album(&sample_album()).unwrap();
+        let mut still_has_tracks = sample_album();
+        still_has_tracks.title = "Random Access Memories".to_string();
+        let kept_album = db.upsert_album(&still_has_tracks).unwrap();
+        db.upsert_track(&sample_track(kept_album, 1, 1, "/music/RAM/01.flac")).unwrap();
+
+        let deleted = db.delete_albums_without_tracks(&[emptied_album, kept_album]).unwrap();
+
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].id, emptied_album);
+        assert!(db.get_album(emptied_album).unwrap().is_none());
+        assert!(db.get_album(kept_album).unwrap().is_some());
     }
 }

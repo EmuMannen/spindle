@@ -35,6 +35,12 @@ impl Library {
     /// the database. Safe to call repeatedly (e.g. on a timer, or from a
     /// filesystem-watch handler) — unchanged files are skipped cheaply.
     pub fn scan(&self, root: impl AsRef<Path>) -> Result<ScanSummary> {
-        scan_directory(&self.db, root.as_ref(), &self.art_cache_dir)
+        self.scan_with_progress(root, |_| {})
+    }
+
+    /// Same as `scan`, but calls `on_progress` with a running count of
+    /// audio files considered — see `scan_directory`'s doc comment.
+    pub fn scan_with_progress(&self, root: impl AsRef<Path>, on_progress: impl FnMut(usize)) -> Result<ScanSummary> {
+        scan_directory(&self.db, root.as_ref(), &self.art_cache_dir, on_progress)
     }
 }
